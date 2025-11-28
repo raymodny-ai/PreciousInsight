@@ -3,7 +3,9 @@
 自动路由到合适的提供商，集成缓存和成本追踪
 """
 import os
-from typing import Optional, Dict
+import json
+import re
+from typing import Optional, Dict, List, Union, Any
 import logging
 
 from .base import LLMProvider, TaskType, LLMRequest, LLMResponse, LLMConfig
@@ -12,6 +14,9 @@ from .adapters.anthropic_adapter import AnthropicAdapter
 from .adapters.google_adapter import GoogleAdapter
 from .adapters.deepseek_adapter import DeepSeekAdapter
 from .cache_manager import CacheManager
+from .prompts.market_analysis_prompt import MarketAnalysisPromptBuilder
+from .prompts.news_summary_prompt import NewsSummaryPromptBuilder
+from .prompts.qa_prompt import QAPromptBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +105,11 @@ class LLMService:
                 return cached
         
         # 选择提供商和模型
-        provider_name, model_name = self._select_provider_and_model(request)
+        try:
+            provider_name, model_name = self._select_provider_and_model(request)
+        except Exception as e:
+            logger.error(f"Provider selection failed: {e}")
+            return None
         
         if provider_name not in self.adapters:
             logger.error(f"Provider {provider_name} not available")
@@ -188,43 +197,120 @@ class LLMService:
         
         return stats
     
+    def _parse_json_response(self, content: str) -> Optional[Dict]:
+        """鲁棒的JSON解析"""
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            # 尝试从Markdown代码块中提取
+            match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', content)
+            if match:
+                try:
+                    return json.loads(match.group(1))
+                except json.JSONDecodeError:
+                    pass
+            
+            # 尝试查找第一个 { 和最后一个 }
+            try:
+                start = content.find('{')
+                end = content.rfind('}')
+                if start != -1 and end != -1:
+                    return json.loads(content[start:end+1])
+            except json.JSONDecodeError:
+                pass
+                
+            logger.error(f"Failed to parse JSON from response: {content[:100]}...")
+            return None
+
     # 便捷方法
-    def summarize(self, text: str, max_length: int = 200) -> Optional[str]:
-        """文本摘要"""
-        prompt = f"请用简洁的中文总结以下文本的核心内容，不超过{max_length}字：\n\n{text}\n\n摘要："
+    def summarize_news(self, articles: List[Dict], focus_topics: List[str] = None) -> Optional[Dict]:
+        """新闻摘要"""
+        prompts = NewsSummaryPromptBuilder.build_focused_summary(articles, focus_topics)
         
         request = LLMRequest(
             task_type=TaskType.SUMMARIZATION,
-            prompt=prompt
+            system_prompt=prompts['system'],
+            prompt=prompts['user']
+        )
+        
+        response = self.complete(request)
+        if not response:
+            return None
+            
+        return self._parse_json_response(response.content)
+    
+    def analyze_market(self, price_data: Dict, news_summary: str, technical_indicators: Dict, historical_context: List[str] = None, use_rag: bool = True) -> Optional[Dict]:
+        """市场分析（增强RAG版本）"""
+        # 如果启用RAG且没有提供历史上下文，从RAG系统检索
+        if use_rag and not historical_context:
+            try:
+                from .rag_system import get_rag_system
+                rag = get_rag_system()
+                
+                # 构建检索查询
+                query = f"黄金 白银 贵金属 市场分析 {price_data.get('symbol', '')}"
+                rag_result = rag.build_context(query, max_reports=3, max_news=5)
+                
+                # 提取上下文文本（限制长度避免超token）
+                rag_context = rag_result.get('context', '')[:2000]
+                if rag_context:
+                    historical_context = [rag_context]
+                    logger.info(f"RAG retrieved {len(rag_result.get('sources', []))} sources for market analysis")
+            except Exception as e:
+                logger.warning(f"RAG retrieval failed: {e}")
+        
+        prompts = MarketAnalysisPromptBuilder.build_comprehensive_analysis(
+            price_data, news_summary, technical_indicators, historical_context
+        )
+        
+        request = LLMRequest(
+            task_type=TaskType.ANALYSIS,
+            system_prompt=prompts['system'],
+            prompt=prompts['user'],
+            temperature=0.3 # Lower temperature for analysis
+        )
+        
+        response = self.complete(request)
+        if not response:
+            return None
+            
+        return self._parse_json_response(response.content)
+    
+    def ask(self, question: str, context_data: Dict = None, chat_history: List[Dict] = None) -> Optional[str]:
+        """问答"""
+        context_data = context_data or {}
+        prompts = QAPromptBuilder.build_contextual_qa(question, context_data, chat_history)
+        
+        request = LLMRequest(
+            task_type=TaskType.QA,
+            system_prompt=prompts['system'],
+            prompt=prompts['user']
         )
         
         response = self.complete(request)
         return response.content if response else None
-    
+
+    # 兼容旧接口
+    def summarize(self, text: str, max_length: int = 200) -> Optional[str]:
+        """简单文本摘要 (旧接口兼容)"""
+        prompt = f"请用简洁的中文总结以下文本的核心内容，不超过{max_length}字：\n\n{text}\n\n摘要："
+        request = LLMRequest(task_type=TaskType.SUMMARIZATION, prompt=prompt)
+        response = self.complete(request)
+        return response.content if response else None
+
     def analyze(self, data: Dict, analysis_type: str = "market") -> Optional[str]:
-        """分析数据"""
+        """通用分析 (旧接口兼容)"""
+        if analysis_type == "market":
+            # 尝试转换为新格式，如果数据结构匹配
+            # 这里简单返回文本
+            pass
+            
         prompt = f"请分析以下{analysis_type}数据并提供专业洞察：\n\n{data}"
-        
         request = LLMRequest(
             task_type=TaskType.ANALYSIS,
             prompt=prompt,
             system_prompt="你是一位资深的金融市场分析师，精通贵金属市场。"
         )
-        
-        response = self.complete(request)
-        return response.content if response else None
-    
-    def ask(self, question: str, context: Optional[str] = None) -> Optional[str]:
-        """问答"""
-        prompt = question
-        if context:
-            prompt = f"基于以下上下文回答问题：\n\n上下文：{context}\n\n问题：{question}"
-        
-        request = LLMRequest(
-            task_type=TaskType.QA,
-            prompt=prompt
-        )
-        
         response = self.complete(request)
         return response.content if response else None
 
